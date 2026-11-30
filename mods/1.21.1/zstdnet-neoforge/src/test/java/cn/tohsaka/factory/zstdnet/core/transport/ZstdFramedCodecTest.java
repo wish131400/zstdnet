@@ -1,24 +1,121 @@
 package cn.tohsaka.factory.zstdnet.core.transport;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.DecoderException;
+import io.netty.handler.codec.EncoderException;
+import net.minecraft.network.CipherDecoder;
+import net.minecraft.network.CipherEncoder;
+import net.minecraft.network.CompressionDecoder;
+import net.minecraft.network.CompressionEncoder;
+import net.minecraft.network.Connection;
+import net.minecraft.network.Varint21FrameDecoder;
+import net.minecraft.network.Varint21LengthFieldPrepender;
+import net.minecraft.network.protocol.PacketFlow;
 import org.junit.jupiter.api.Test;
 
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import java.lang.reflect.Field;
 import java.util.Arrays;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ZstdFramedCodecTest {
+    @Test
+    void encryptedTransportDeliversOversizedSyncPacketsInOrder() throws Exception {
+        EmbeddedChannel sender = new EmbeddedChannel();
+        EmbeddedChannel receiver = new EmbeddedChannel();
+        ByteBuf wire = Unpooled.buffer();
+        try {
+            sender.pipeline().addLast("encrypt", new CipherEncoder(cipher(Cipher.ENCRYPT_MODE)));
+            sender.pipeline().addLast("prepender", new Varint21LengthFieldPrepender());
+            sender.pipeline().addLast("compress", new CompressionEncoder(256));
+            receiver.pipeline().addLast("decrypt", new CipherDecoder(cipher(Cipher.DECRYPT_MODE)));
+            receiver.pipeline().addLast("splitter", new Varint21FrameDecoder(null));
+            receiver.pipeline().addLast("decompress", new CompressionDecoder(256, true));
+            Connection outgoing = connection(sender);
+            Connection incoming = connection(receiver);
+            ZstdPipeline.enableExtendedPacketLengths(outgoing);
+            ZstdPipeline.enableExtendedPacketLengths(incoming);
+            ZstdPipeline.installClientDecoder(incoming, () -> { });
+            receiver.runPendingTasks();
+
+            byte[] activation = {1, 2, 3};
+            sender.writeOutbound(Unpooled.wrappedBuffer(activation));
+            appendOutbound(sender, wire);
+            ZstdPipeline.installClientEncoder(outgoing, 3);
+            sender.runPendingTasks();
+
+            byte[][] packets = {
+                activation, {4}, new byte[5_365_775], new byte[8_388_603], {5}
+            };
+            Random data = new Random(14);
+            for (int index = 1; index < packets.length; index++) {
+                if (packets[index].length > 1) {
+                    data.nextBytes(packets[index]);
+                }
+                sender.writeOutbound(Unpooled.wrappedBuffer(packets[index]));
+                flushBatches(sender);
+                appendOutbound(sender, wire);
+            }
+
+            // Exercise a fragmented socket read and several coalesced frames in the next read.
+            receiver.writeInbound(wire.readRetainedSlice(2));
+            assertNull(receiver.readInbound());
+            receiver.writeInbound(wire.retain());
+            for (byte[] packet : packets) {
+                ByteBuf restored = receiver.readInbound();
+                assertNotNull(restored);
+                try {
+                    assertArrayEquals(packet, ByteBufUtil.getBytes(restored));
+                } finally {
+                    restored.release();
+                }
+            }
+            assertNull(receiver.readInbound());
+            assertNull(receiver.pipeline().get("decompress"));
+        } finally {
+            wire.release();
+            sender.finishAndReleaseAll();
+            receiver.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void rejectsOversizedOutgoingPacketBeyondZstdLimit() throws Exception {
+        EmbeddedChannel sender = new EmbeddedChannel();
+        try {
+            sender.pipeline().addLast("prepender", new Varint21LengthFieldPrepender());
+            Connection connection = connection(sender);
+            ZstdPipeline.enableExtendedPacketLengths(connection);
+            ZstdPipeline.installClientEncoder(connection, 3);
+            sender.runPendingTasks();
+
+            ByteBuf packet = Unpooled.buffer(8 * 1024 * 1024 + 1).writeZero(8 * 1024 * 1024 + 1);
+            EncoderException failure = assertThrows(EncoderException.class, () -> sender.writeOutbound(packet));
+            assertTrue(failure.getMessage().contains("exceeds Zstd size limit"));
+            assertEquals(0, packet.refCnt());
+            assertNull(sender.readOutbound());
+        } finally {
+            sender.finishAndReleaseAll();
+        }
+    }
+
     @Test
     void acceptsFragmentedVanillaFrameWithFourByteLength() {
         EmbeddedChannel decoder = new EmbeddedChannel(new ZstdFramedCodec.Decoder(ignored -> { }, ignored -> { }));
@@ -179,6 +276,32 @@ class ZstdFramedCodecTest {
         ((ByteBuf) decoder.readInbound()).release();
         encoder.finishAndReleaseAll();
         decoder.finishAndReleaseAll();
+    }
+
+    private static void appendOutbound(EmbeddedChannel sender, ByteBuf wire) {
+        ByteBuf frame;
+        while ((frame = sender.readOutbound()) != null) {
+            try {
+                wire.writeBytes(frame);
+            } finally {
+                frame.release();
+            }
+        }
+    }
+
+    private static Connection connection(Channel channel) throws ReflectiveOperationException {
+        Connection connection = new Connection(PacketFlow.SERVERBOUND);
+        Field field = Connection.class.getDeclaredField("channel");
+        field.setAccessible(true);
+        field.set(connection, channel);
+        return connection;
+    }
+
+    private static Cipher cipher(int mode) throws Exception {
+        byte[] key = new byte[16];
+        Cipher cipher = Cipher.getInstance("AES/CFB8/NoPadding");
+        cipher.init(mode, new SecretKeySpec(key, "AES"), new IvParameterSpec(key));
+        return cipher;
     }
 
     private static void flushBatches(EmbeddedChannel channel) {

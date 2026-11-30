@@ -43,16 +43,22 @@ class LanCompressionSyncTest {
             Connection connection = connection(receiving);
             NetworkEvent.Context context = context(connection);
             receive("INTEGRATED_CHANNEL", "IntegratedPrepareMessage", 1, context);
+            receiving.runPendingTasks();
+            assertNull(receiving.pipeline().get("zstdnet_decode"));
+            assertNull(receiving.readOutbound());
+
+            receive("INTEGRATED_CHANNEL", "IntegratedPrepareMessage", 2, context);
             assertTrue(context.getPacketHandled());
             receiving.runPendingTasks();
             assertNotNull(receiving.pipeline().get("zstdnet_decode"));
             ServerboundCustomPayloadPacket ready = receiving.readOutbound();
             assertNotNull(ready);
-            assertEquals("zstdnet:integrated_transport", ready.getIdentifier().toString());
+            assertEquals("zstdnet:integrated_transport_v2", ready.getIdentifier().toString());
             ready.getData().release();
 
             receive("CHANNEL", "ActivateMessage", -1, context);
             assertNotNull(receiving.pipeline().get("zstdnet_encode"));
+            assertNotNull(receiving.pipeline().get("zstdnet_oversized_prepender"));
             assertNull(receiving.pipeline().get("compress"));
             assertNull(other.pipeline().get("zstdnet_decode"));
             assertNull(other.pipeline().get("zstdnet_encode"));

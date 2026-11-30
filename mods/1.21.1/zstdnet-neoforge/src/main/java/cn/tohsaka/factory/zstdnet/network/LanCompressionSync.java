@@ -55,6 +55,7 @@ public final class LanCompressionSync {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(LanCompressionSync.class);
     private static final String PROTOCOL_VERSION = "2";
+    private static final int INTEGRATED_VERSION = 2;
     private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
 
     private LanCompressionSync() {
@@ -91,18 +92,20 @@ public final class LanCompressionSync {
 
     public static void requestIntegratedUpgrade(ServerPlayer player) {
         Connection connection = player.connection.getConnection();
-        if (!NetworkRegistry.hasChannel(connection, ConnectionProtocol.PLAY, IntegratedPrepareMessage.ID)) {
+        if (!NetworkRegistry.hasChannel(connection, ConnectionProtocol.PLAY, IntegratedPrepareMessage.ID)
+            || !NetworkRegistry.hasChannel(connection, ConnectionProtocol.PLAY, IntegratedReadyMessage.ID)) {
             return;
         }
         if (!ZstdPipeline.canUpgrade(connection)) {
             ZstdPipeline.notifyKryptonFallback(connection, player::sendSystemMessage);
             return;
         }
-        ZstdPipeline.offerUpgrade(connection, () -> new ClientboundCustomPayloadPacket(new IntegratedPrepareMessage(1)));
+        ZstdPipeline.offerUpgrade(connection, () -> new ClientboundCustomPayloadPacket(new IntegratedPrepareMessage(INTEGRATED_VERSION)));
     }
 
     private record IntegratedPrepareMessage(int version) implements CustomPacketPayload {
-        private static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath(Zstdnet.MODID, "integrated_prepare");
+        // A distinct optional channel keeps peers on the original compression when they lack extended packet support.
+        private static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath(Zstdnet.MODID, "integrated_prepare_v2");
         private static final Type<IntegratedPrepareMessage> TYPE = new Type<>(ID);
         private static final StreamCodec<RegistryFriendlyByteBuf, IntegratedPrepareMessage> STREAM_CODEC = StreamCodec.composite(
             ByteBufCodecs.VAR_INT, IntegratedPrepareMessage::version, IntegratedPrepareMessage::new
@@ -114,10 +117,11 @@ public final class LanCompressionSync {
         }
 
         private static void handle(IntegratedPrepareMessage message, IPayloadContext context) {
-            if (message.version != 1) {
+            if (message.version != INTEGRATED_VERSION) {
                 return;
             }
-            prepareClientTransport(context, new IntegratedReadyMessage(1));
+            ZstdPipeline.enableExtendedPacketLengths(context.connection());
+            prepareClientTransport(context, new IntegratedReadyMessage(INTEGRATED_VERSION));
         }
     }
 
@@ -136,6 +140,7 @@ public final class LanCompressionSync {
             || !ZstdPipeline.consumeUpgradeOffer(connection)) {
             return;
         }
+        ZstdPipeline.enableExtendedPacketLengths(connection);
         ZstdPipeline.installDecoder(connection,
             ServerProxyBootstrap::addIntegratedRawUp,
             ServerProxyBootstrap::addIntegratedWireUp,
@@ -149,7 +154,7 @@ public final class LanCompressionSync {
     }
 
     private record IntegratedReadyMessage(int version) implements CustomPacketPayload {
-        private static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath(Zstdnet.MODID, "integrated_ready");
+        private static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath(Zstdnet.MODID, "integrated_ready_v2");
         private static final Type<IntegratedReadyMessage> TYPE = new Type<>(ID);
         private static final StreamCodec<RegistryFriendlyByteBuf, IntegratedReadyMessage> STREAM_CODEC = StreamCodec.composite(
             ByteBufCodecs.VAR_INT, IntegratedReadyMessage::version, IntegratedReadyMessage::new
@@ -161,8 +166,8 @@ public final class LanCompressionSync {
         }
 
         private static void handle(IntegratedReadyMessage message, IPayloadContext context) {
-            if (message.version == 1) {
-                ReadyMessage.handle(new ReadyMessage(-1), context);
+            if (message.version == INTEGRATED_VERSION) {
+                activateIntegrated(context.connection());
             }
         }
     }
@@ -198,9 +203,7 @@ public final class LanCompressionSync {
         }
 
         private static void handle(PrepareMessage message, IPayloadContext context) {
-            if (message.threshold == -1) {
-                prepareClientTransport(context, new ReadyMessage(-1));
-            } else {
+            if (message.threshold != -1) {
                 context.reply(new ReadyMessage(message.threshold));
             }
         }
@@ -222,7 +225,6 @@ public final class LanCompressionSync {
 
         private static void handle(ReadyMessage message, IPayloadContext context) {
             if (message.threshold == -1) {
-                activateIntegrated(context.connection());
                 return;
             }
             context.enqueueWork(() -> {

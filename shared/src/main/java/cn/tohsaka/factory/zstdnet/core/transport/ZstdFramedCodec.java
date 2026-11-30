@@ -6,6 +6,7 @@ import com.github.luben.zstd.ZstdDecompressCtx;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.handler.codec.DecoderException;
@@ -26,13 +27,45 @@ public final class ZstdFramedCodec {
     public static final int VERSION = 1;
     private static final int MAGIC = 0x80808080;
     private static final int HEADER_SIZE = 12;
-    private static final int MAX_RAW_FRAME = 8 * 1024 * 1024 + 5;
+    private static final int MAX_VANILLA_PACKET = (1 << 21) - 1;
+    private static final int MAX_PACKET = 8 * 1024 * 1024;
+    private static final int EXTENDED_LENGTH_BYTES = 4;
+    private static final int MAX_RAW_FRAME = MAX_PACKET + 5;
     private static final int MAX_COMPRESSED_FRAME = 9 * 1024 * 1024;
     private static final int CHUNK_SIZE = 64 * 1024;
     private static final int MAX_BATCH_SIZE = 64 * 1024;
     private static final int FLUSH_DELAY_MILLIS = 2;
 
     private ZstdFramedCodec() {
+    }
+
+    static final class OversizedPrepender extends ChannelOutboundHandlerAdapter {
+        @Override
+        public void write(ChannelHandlerContext context, Object message, ChannelPromise promise) {
+            if (!(message instanceof ByteBuf input) || input.readableBytes() <= MAX_VANILLA_PACKET) {
+                context.write(message, promise);
+                return;
+            }
+            ByteBuf frame = null;
+            try {
+                int length = input.readableBytes();
+                if (length > MAX_PACKET) {
+                    throw new EncoderException("Minecraft packet exceeds Zstd size limit: " + length);
+                }
+                frame = context.alloc().directBuffer(length + EXTENDED_LENGTH_BYTES);
+                for (int shift = 0; shift < 21; shift += 7) {
+                    frame.writeByte(0x80 | ((length >>> shift) & 0x7F));
+                }
+                frame.writeByte(length >>> 21);
+                frame.writeBytes(input, input.readerIndex(), length);
+                // Start after the original prepender in the outbound direction.
+                context.pipeline().context("prepender").write(frame, promise);
+                frame = null;
+            } finally {
+                ReferenceCountUtil.release(frame);
+                input.release();
+            }
+        }
     }
 
     public static final class Encoder extends ChannelDuplexHandler {
@@ -260,6 +293,7 @@ public final class ZstdFramedCodec {
         private final LongConsumer rawBytes;
         private final LongConsumer wireBytes;
         private final Runnable onFirstZstdFrame;
+        private final boolean extendedPacketLengths;
         private boolean receivedZstdFrame;
 
         public Decoder(LongConsumer rawBytes, LongConsumer wireBytes) {
@@ -267,9 +301,14 @@ public final class ZstdFramedCodec {
         }
 
         public Decoder(LongConsumer rawBytes, LongConsumer wireBytes, Runnable onFirstZstdFrame) {
+            this(rawBytes, wireBytes, onFirstZstdFrame, false);
+        }
+
+        Decoder(LongConsumer rawBytes, LongConsumer wireBytes, Runnable onFirstZstdFrame, boolean extendedPacketLengths) {
             this.rawBytes = rawBytes;
             this.wireBytes = wireBytes;
             this.onFirstZstdFrame = onFirstZstdFrame;
+            this.extendedPacketLengths = extendedPacketLengths;
         }
 
         @Override
@@ -317,15 +356,40 @@ public final class ZstdFramedCodec {
                 throw new DecoderException("zstd frame size mismatch");
             }
             target.flip();
-            ByteBuf decoded = context.alloc().buffer(rawLength);
-            decoded.writeBytes(target);
+            // Batches are at most 64 KiB. Anything larger than a vanilla frame must be a
+            // standalone oversized packet with a four-byte length inside the Zstd frame.
+            boolean oversized = extendedPacketLengths && rawLength > MAX_VANILLA_PACKET + 3;
+            if (oversized) {
+                validateOversizedLength(target);
+            }
             if (!receivedZstdFrame) {
                 receivedZstdFrame = true;
                 onFirstZstdFrame.run();
             }
             rawBytes.accept(rawLength);
             wireBytes.accept(HEADER_SIZE + compressedLength);
-            output.add(decoded);
+            ByteBuf decoded = context.alloc().buffer(target.remaining()).writeBytes(target);
+            if (oversized) {
+                context.pipeline().context("splitter").fireChannelRead(decoded);
+            } else {
+                output.add(decoded);
+            }
+        }
+
+        private static void validateOversizedLength(ByteBuffer frame) {
+            int length = 0;
+            for (int shift = 0; shift < 21; shift += 7) {
+                int next = frame.get() & 0xFF;
+                if ((next & 0x80) == 0) {
+                    throw new DecoderException("invalid oversized Minecraft packet length");
+                }
+                length |= (next & 0x7F) << shift;
+            }
+            int high = frame.get() & 0xFF;
+            length |= high << 21;
+            if (high == 0 || length > MAX_PACKET || length != frame.remaining()) {
+                throw new DecoderException("invalid oversized Minecraft packet length: " + length);
+            }
         }
 
         private void forwardVanillaFrame(ByteBuf input, List<Object> output) {

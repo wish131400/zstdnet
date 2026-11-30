@@ -45,13 +45,14 @@ import java.util.List;
 public final class LanCompressionSync {
     public static final int LAN_THRESHOLD = 256;
     private static final int MAX_REPORT_BYTES = 1024 * 1024;
+    private static final int INTEGRATED_VERSION = 2;
 
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final ResourceLocation PREPARE_ID = new ResourceLocation(Zstdnet.MODID, "lan_compression_prepare");
     private static final ResourceLocation READY_ID = new ResourceLocation(Zstdnet.MODID, "lan_compression_ready");
     private static final ResourceLocation ACTIVATE_ID = new ResourceLocation(Zstdnet.MODID, "lan_compression_activate");
-    private static final ResourceLocation INTEGRATED_PREPARE_ID = new ResourceLocation(Zstdnet.MODID, "integrated_prepare");
-    private static final ResourceLocation INTEGRATED_READY_ID = new ResourceLocation(Zstdnet.MODID, "integrated_ready");
+    private static final ResourceLocation INTEGRATED_PREPARE_ID = new ResourceLocation(Zstdnet.MODID, "integrated_prepare_v2");
+    private static final ResourceLocation INTEGRATED_READY_ID = new ResourceLocation(Zstdnet.MODID, "integrated_ready_v2");
     private static final ResourceLocation SERVER_HUD_ID = new ResourceLocation(Zstdnet.MODID, "server_hud");
     private static final ResourceLocation TRAFFIC_REPORT_REQUEST_ID = new ResourceLocation(Zstdnet.MODID, "traffic_report_request");
     private static final ResourceLocation TRAFFIC_REPORT_RESPONSE_ID = new ResourceLocation(Zstdnet.MODID, "traffic_report_response");
@@ -71,9 +72,6 @@ public final class LanCompressionSync {
         ServerPlayNetworking.registerGlobalReceiver(READY_ID, (server, player, handler, buf, responseSender) -> {
             int threshold = buf.readVarInt();
             if (threshold == -1) {
-                if (ServerPlayNetworking.canSend(player, INTEGRATED_PREPARE_ID)) {
-                    activateIntegrated(player);
-                }
                 return;
             }
             server.execute(() -> {
@@ -92,7 +90,7 @@ public final class LanCompressionSync {
 
         ServerPlayNetworking.registerGlobalReceiver(INTEGRATED_READY_ID, (server, player, handler, buf, responseSender) -> {
             int version = buf.readVarInt();
-            if (version == 1 && ServerPlayNetworking.canSend(player, INTEGRATED_PREPARE_ID)) {
+            if (version == INTEGRATED_VERSION && ServerPlayNetworking.canSend(player, INTEGRATED_PREPARE_ID)) {
                 activateIntegrated(player);
             }
         });
@@ -124,6 +122,7 @@ public final class LanCompressionSync {
         if (!ZstdPipeline.consumeUpgradeOffer(connection)) {
             return;
         }
+        ZstdPipeline.enableExtendedPacketLengths(connection);
         ZstdPipeline.installDecoder(connection,
             ServerProxyBootstrap::addIntegratedRawUp,
             ServerProxyBootstrap::addIntegratedWireUp,
@@ -149,22 +148,19 @@ public final class LanCompressionSync {
 
         ClientPlayNetworking.registerGlobalReceiver(PREPARE_ID, (client, handler, buf, responseSender) -> {
             int threshold = buf.readVarInt();
-            Connection connection = handler.getConnection();
-            if (threshold == -1) {
-                prepareClientTransport(client, connection, READY_ID, -1);
-            } else {
+            if (threshold != -1) {
                 FriendlyByteBuf ready = PacketByteBufs.create();
                 ready.writeVarInt(threshold);
-                connection.send(ClientPlayNetworking.createC2SPacket(READY_ID, ready));
+                handler.getConnection().send(ClientPlayNetworking.createC2SPacket(READY_ID, ready));
             }
         });
 
         ClientPlayNetworking.registerGlobalReceiver(INTEGRATED_PREPARE_ID, (client, handler, buf, responseSender) -> {
             int version = buf.readVarInt();
-            if (version != 1) {
+            if (version != INTEGRATED_VERSION) {
                 return;
             }
-            prepareClientTransport(client, handler.getConnection(), INTEGRATED_READY_ID, 1);
+            prepareClientTransport(client, handler.getConnection());
         });
 
         ClientPlayNetworking.registerGlobalReceiver(ACTIVATE_ID, (client, handler, buf, responseSender) -> {
@@ -190,12 +186,13 @@ public final class LanCompressionSync {
 
     }
 
-    private static void prepareClientTransport(Minecraft client, Connection connection, ResourceLocation readyId, int value) {
+    private static void prepareClientTransport(Minecraft client, Connection connection) {
         if (ZstdPipeline.canUpgrade(connection)) {
+            ZstdPipeline.enableExtendedPacketLengths(connection);
             ZstdPipeline.installClientDecoder(connection, () -> {
                 FriendlyByteBuf ready = PacketByteBufs.create();
-                ready.writeVarInt(value);
-                ZstdPipeline.sendUpgradeReady(connection, ClientPlayNetworking.createC2SPacket(readyId, ready));
+                ready.writeVarInt(INTEGRATED_VERSION);
+                ZstdPipeline.sendUpgradeReady(connection, ClientPlayNetworking.createC2SPacket(INTEGRATED_READY_ID, ready));
             });
         } else {
             client.execute(() -> {
@@ -228,7 +225,7 @@ public final class LanCompressionSync {
         }
         ZstdPipeline.offerUpgrade(connection, () -> {
             FriendlyByteBuf prepare = PacketByteBufs.create();
-            prepare.writeVarInt(1);
+            prepare.writeVarInt(INTEGRATED_VERSION);
             return ServerPlayNetworking.createS2CPacket(INTEGRATED_PREPARE_ID, prepare);
         });
     }

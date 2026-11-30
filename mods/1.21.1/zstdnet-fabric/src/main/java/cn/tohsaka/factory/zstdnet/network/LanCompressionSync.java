@@ -50,6 +50,7 @@ import org.slf4j.Logger;
 public final class LanCompressionSync {
     public static final int LAN_THRESHOLD = 256;
     private static final int MAX_REPORT_BYTES = 1024 * 1024;
+    private static final int INTEGRATED_VERSION = 2;
 
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
@@ -144,12 +145,10 @@ public final class LanCompressionSync {
     public static boolean handleTransportPacket(Connection connection, Packet<?> packet) {
         if (packet instanceof ClientboundCustomPayloadPacket incoming) {
             CustomPacketPayload payload = incoming.payload();
-            if (payload instanceof IntegratedPrepareMessage message && message.version() == 1) {
-                prepareClientTransport(connection, new IntegratedReadyMessage(1));
-                return true;
-            }
-            if (payload instanceof PrepareMessage message && message.threshold() == -1) {
-                prepareClientTransport(connection, new ReadyMessage(-1));
+            if (payload instanceof IntegratedPrepareMessage message) {
+                if (message.version() == INTEGRATED_VERSION) {
+                    prepareClientTransport(connection);
+                }
                 return true;
             }
             if (payload instanceof ActivateMessage message && message.threshold() == -1) {
@@ -158,10 +157,9 @@ public final class LanCompressionSync {
             }
         } else if (packet instanceof ServerboundCustomPayloadPacket incoming) {
             CustomPacketPayload payload = incoming.payload();
-            boolean ready = payload instanceof IntegratedReadyMessage integrated && integrated.version() == 1
-                || payload instanceof ReadyMessage legacy && legacy.threshold() == -1;
-            if (ready) {
-                if (connection.getPacketListener() instanceof ServerGamePacketListenerImpl listener
+            if (payload instanceof IntegratedReadyMessage message) {
+                if (message.version() == INTEGRATED_VERSION
+                    && connection.getPacketListener() instanceof ServerGamePacketListenerImpl listener
                     && ServerPlayNetworking.canSend(listener.player, IntegratedPrepareMessage.TYPE)) {
                     activateIntegrated(connection);
                 }
@@ -171,10 +169,12 @@ public final class LanCompressionSync {
         return false;
     }
 
-    private static void prepareClientTransport(Connection connection, CustomPacketPayload ready) {
+    private static void prepareClientTransport(Connection connection) {
         if (ZstdPipeline.canUpgrade(connection)) {
+            ZstdPipeline.enableExtendedPacketLengths(connection);
             ZstdPipeline.installClientDecoder(connection, () ->
-                ZstdPipeline.sendUpgradeReady(connection, ClientPlayNetworking.createC2SPacket(ready)));
+                ZstdPipeline.sendUpgradeReady(connection, ClientPlayNetworking.createC2SPacket(
+                    new IntegratedReadyMessage(INTEGRATED_VERSION))));
         } else {
             Minecraft minecraft = Minecraft.getInstance();
             minecraft.execute(() -> {
@@ -204,13 +204,14 @@ public final class LanCompressionSync {
             ZstdPipeline.notifyKryptonFallback(connection, player::sendSystemMessage);
             return;
         }
-        ZstdPipeline.offerUpgrade(connection, () -> ServerPlayNetworking.createS2CPacket(new IntegratedPrepareMessage(1)));
+        ZstdPipeline.offerUpgrade(connection, () -> ServerPlayNetworking.createS2CPacket(new IntegratedPrepareMessage(INTEGRATED_VERSION)));
     }
 
     private static void activateIntegrated(Connection connection) {
         if (!ZstdPipeline.consumeUpgradeOffer(connection)) {
             return;
         }
+        ZstdPipeline.enableExtendedPacketLengths(connection);
         ZstdPipeline.installDecoder(connection,
             ServerProxyBootstrap::addIntegratedRawUp,
             ServerProxyBootstrap::addIntegratedWireUp,
@@ -264,7 +265,7 @@ public final class LanCompressionSync {
     }
 
     private record IntegratedPrepareMessage(int version) implements CustomPacketPayload {
-        private static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath(Zstdnet.MODID, "integrated_prepare");
+        private static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath(Zstdnet.MODID, "integrated_prepare_v2");
         private static final Type<IntegratedPrepareMessage> TYPE = new Type<>(ID);
         private static final StreamCodec<RegistryFriendlyByteBuf, IntegratedPrepareMessage> STREAM_CODEC = StreamCodec.composite(
             ByteBufCodecs.VAR_INT, IntegratedPrepareMessage::version, IntegratedPrepareMessage::new
@@ -277,7 +278,7 @@ public final class LanCompressionSync {
     }
 
     private record IntegratedReadyMessage(int version) implements CustomPacketPayload {
-        private static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath(Zstdnet.MODID, "integrated_ready");
+        private static final ResourceLocation ID = ResourceLocation.fromNamespaceAndPath(Zstdnet.MODID, "integrated_ready_v2");
         private static final Type<IntegratedReadyMessage> TYPE = new Type<>(ID);
         private static final StreamCodec<RegistryFriendlyByteBuf, IntegratedReadyMessage> STREAM_CODEC = StreamCodec.composite(
             ByteBufCodecs.VAR_INT, IntegratedReadyMessage::version, IntegratedReadyMessage::new

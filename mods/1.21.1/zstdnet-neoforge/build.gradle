@@ -89,6 +89,10 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
 
+tasks.named('compileTestJava', JavaCompile).configure {
+    classpath += sourceSets.main.compileClasspath
+}
+
 tasks.named('test', Test).configure {
     useJUnitPlatform()
     classpath += sourceSets.main.compileClasspath

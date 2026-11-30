@@ -29,7 +29,6 @@ import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.Connection;
 import net.minecraft.network.FriendlyByteBuf;
-import net.minecraft.network.protocol.Packet;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.network.NetworkDirection;
@@ -49,6 +48,8 @@ public final class LanCompressionSync {
 
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final String PROTOCOL_VERSION = "2";
+    private static final int INTEGRATED_VERSION = 2;
+    private static final String INTEGRATED_CHANNEL_VERSION = Integer.toString(INTEGRATED_VERSION);
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
         new ResourceLocation(Zstdnet.MODID, "lan_compression"),
         () -> PROTOCOL_VERSION,
@@ -56,10 +57,10 @@ public final class LanCompressionSync {
         version -> NetworkRegistry.ABSENT.equals(version) || NetworkRegistry.ACCEPTVANILLA.equals(version) || PROTOCOL_VERSION.equals(version)
     );
     private static final SimpleChannel INTEGRATED_CHANNEL = NetworkRegistry.newSimpleChannel(
-        new ResourceLocation(Zstdnet.MODID, "integrated_transport"),
-        () -> "1",
-        version -> NetworkRegistry.ABSENT.equals(version) || NetworkRegistry.ACCEPTVANILLA.equals(version) || "1".equals(version),
-        version -> NetworkRegistry.ABSENT.equals(version) || NetworkRegistry.ACCEPTVANILLA.equals(version) || "1".equals(version)
+        new ResourceLocation(Zstdnet.MODID, "integrated_transport_v2"),
+        () -> INTEGRATED_CHANNEL_VERSION,
+        version -> NetworkRegistry.ABSENT.equals(version) || NetworkRegistry.ACCEPTVANILLA.equals(version) || INTEGRATED_CHANNEL_VERSION.equals(version),
+        version -> NetworkRegistry.ABSENT.equals(version) || NetworkRegistry.ACCEPTVANILLA.equals(version) || INTEGRATED_CHANNEL_VERSION.equals(version)
     );
 
     private static boolean initialized;
@@ -137,7 +138,7 @@ public final class LanCompressionSync {
             return;
         }
         ZstdPipeline.offerUpgrade(connection, () -> INTEGRATED_CHANNEL.toVanillaPacket(
-            new IntegratedPrepareMessage(1), NetworkDirection.PLAY_TO_CLIENT));
+            new IntegratedPrepareMessage(INTEGRATED_VERSION), NetworkDirection.PLAY_TO_CLIENT));
     }
 
     private record IntegratedPrepareMessage(int version) {
@@ -151,18 +152,19 @@ public final class LanCompressionSync {
 
         private static void handle(IntegratedPrepareMessage message, Supplier<NetworkEvent.Context> supplier) {
             NetworkEvent.Context context = supplier.get();
-            if (message.version == 1) {
-                prepareClientTransport(context, () -> INTEGRATED_CHANNEL.toVanillaPacket(
-                    new IntegratedReadyMessage(1), NetworkDirection.PLAY_TO_SERVER));
+            if (message.version == INTEGRATED_VERSION) {
+                prepareClientTransport(context);
             }
             context.setPacketHandled(true);
         }
     }
 
-    private static void prepareClientTransport(NetworkEvent.Context context, Supplier<Packet<?>> ready) {
+    private static void prepareClientTransport(NetworkEvent.Context context) {
         Connection connection = context.getNetworkManager();
         if (ZstdPipeline.canUpgrade(connection)) {
-            ZstdPipeline.installClientDecoder(connection, () -> ZstdPipeline.sendUpgradeReady(connection, ready.get()));
+            ZstdPipeline.enableExtendedPacketLengths(connection);
+            ZstdPipeline.installClientDecoder(connection, () -> ZstdPipeline.sendUpgradeReady(connection,
+                INTEGRATED_CHANNEL.toVanillaPacket(new IntegratedReadyMessage(INTEGRATED_VERSION), NetworkDirection.PLAY_TO_SERVER)));
         } else {
             context.enqueueWork(() -> {
                 Minecraft minecraft = Minecraft.getInstance();
@@ -178,6 +180,7 @@ public final class LanCompressionSync {
         if (!INTEGRATED_CHANNEL.isRemotePresent(connection) || !ZstdPipeline.consumeUpgradeOffer(connection)) {
             return;
         }
+        ZstdPipeline.enableExtendedPacketLengths(connection);
         ZstdPipeline.installDecoder(connection,
             ServerProxyBootstrap::addIntegratedRawUp,
             ServerProxyBootstrap::addIntegratedWireUp,
@@ -201,11 +204,11 @@ public final class LanCompressionSync {
         }
 
         private static void handle(IntegratedReadyMessage message, Supplier<NetworkEvent.Context> supplier) {
-            if (message.version == 1) {
-                ReadyMessage.handle(new ReadyMessage(-1), supplier);
-            } else {
-                supplier.get().setPacketHandled(true);
+            NetworkEvent.Context context = supplier.get();
+            if (message.version == INTEGRATED_VERSION) {
+                activateIntegrated(context.getNetworkManager());
             }
+            context.setPacketHandled(true);
         }
     }
 
@@ -237,9 +240,7 @@ public final class LanCompressionSync {
 
         private static void handle(PrepareMessage message, Supplier<NetworkEvent.Context> supplier) {
             NetworkEvent.Context context = supplier.get();
-            if (message.threshold == -1) {
-                prepareClientTransport(context, () -> CHANNEL.toVanillaPacket(new ReadyMessage(-1), NetworkDirection.PLAY_TO_SERVER));
-            } else {
+            if (message.threshold != -1) {
                 CHANNEL.sendTo(new ReadyMessage(message.threshold), context.getNetworkManager(), NetworkDirection.PLAY_TO_SERVER);
             }
             context.setPacketHandled(true);
@@ -258,7 +259,6 @@ public final class LanCompressionSync {
         private static void handle(ReadyMessage message, Supplier<NetworkEvent.Context> supplier) {
             NetworkEvent.Context context = supplier.get();
             if (message.threshold == -1) {
-                activateIntegrated(context.getNetworkManager());
                 context.setPacketHandled(true);
                 return;
             }

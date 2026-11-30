@@ -25,10 +25,12 @@ public final class ZstdPipeline {
     private static final Logger LOGGER = LoggerFactory.getLogger(ZstdPipeline.class);
     private static final String DECODER = "zstdnet_decode";
     private static final String ENCODER = "zstdnet_encode";
+    private static final String OVERSIZED_PREPENDER = "zstdnet_oversized_prepender";
     private static final String ACTIVATION_BOUNDARY = "zstdnet_activation_boundary";
     private static final String UPGRADE_GATE = "zstdnet_upgrade_gate";
     private static final AttributeKey<Boolean> UPGRADE_OFFERED = AttributeKey.valueOf("zstdnet_upgrade_offered");
     private static final AttributeKey<Boolean> UPGRADE_REQUESTED = AttributeKey.valueOf("zstdnet_upgrade_requested");
+    private static final AttributeKey<Boolean> EXTENDED_PACKET_LENGTHS = AttributeKey.valueOf("zstdnet_extended_packet_lengths");
     private static final AttributeKey<Boolean> KRYPTON_NOTICE_SENT = AttributeKey.valueOf("zstdnet_krypton_notice_sent");
     private static final Field CHANNEL_FIELD = findChannelField();
     private static final Field BUFFERED_INPUT_FIELD = findBufferedInputField();
@@ -116,6 +118,13 @@ public final class ZstdPipeline {
             LOGGER.info("[zstdnet] decoder ready sent on {}.", channel.id())));
     }
 
+    public static void enableExtendedPacketLengths(Connection connection) {
+        Channel channel = channel(connection);
+        if (channel != null) {
+            channel.attr(EXTENDED_PACKET_LENGTHS).set(true);
+        }
+    }
+
     public static void sendUpgradeActivation(Connection connection, Packet<?> packet, int level,
                                               LongConsumer rawBytes, LongConsumer wireBytes,
                                               Runnable onActive, Runnable onInactive) {
@@ -190,7 +199,7 @@ public final class ZstdPipeline {
                     }
                     LOGGER.info("[zstdnet] inbound Zstd active on {}: vanilla_decompress={}, encrypted={}.",
                         channel.id(), pipeline.get("decompress") != null, pipeline.get("decrypt") != null);
-                });
+                }, Boolean.TRUE.equals(channel.attr(EXTENDED_PACKET_LENGTHS).get()));
                 pipeline.addBefore("splitter", DECODER, decoder);
                 int pendingBytes = buffered == null ? 0 : buffered.readableBytes();
                 if (pendingBytes > 0) {
@@ -232,6 +241,9 @@ public final class ZstdPipeline {
                     pipeline.addAfter("encrypt", ENCODER, encoder);
                 } else {
                     pipeline.addBefore("prepender", ENCODER, encoder);
+                }
+                if (Boolean.TRUE.equals(channel.attr(EXTENDED_PACKET_LENGTHS).get())) {
+                    pipeline.addAfter("prepender", OVERSIZED_PREPENDER, new ZstdFramedCodec.OversizedPrepender());
                 }
                 LOGGER.info("[zstdnet] outbound Zstd active on {}: level={}, vanilla_compress={}, encrypted={}.",
                     channel.id(), level, pipeline.get("compress") != null, pipeline.get("encrypt") != null);
